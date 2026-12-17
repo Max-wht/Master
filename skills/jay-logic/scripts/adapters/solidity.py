@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
+from collections import defaultdict
 from pathlib import Path
 
 LANGUAGE = "solidity"
@@ -45,32 +47,35 @@ def detect(project_root: Path, include_files: list[Path] | None = None) -> bool:
 
 
 def collect(project_root: Path, include_files: list[Path] | None = None) -> dict:
-    files = list(_iter_files(project_root, include_files=include_files))
     nodes: list[dict] = []
     edges: list[dict] = []
-    functions: list[dict] = []
-    state_vars: dict[str, dict] = {}
-    events: dict[str, dict] = {}
-    contracts: list[dict] = []
-
-    for path in files:
+    declarations = defaultdict(list)
+    bodies = []
+    issues = defaultdict(set)
+    for path in sorted(set(_iter_files(project_root, include_files=include_files))):
         parsed = _parse_file(project_root, path)
         nodes.extend(parsed["nodes"])
-        functions.extend(parsed["functions"])
-        contracts.extend(parsed["contracts"])
-        state_vars.update(parsed["state_vars"])
-        events.update(parsed["events"])
+        bodies.extend(parsed["bodies"])
+        for key, options in parsed["declarations"].items():
+            declarations[key].extend(options)
 
-    function_by_name: dict[str, list[dict]] = {}
-    for fn in functions:
-        function_by_name.setdefault(fn["name"], []).append(fn)
+    state_names = {name for _, kind, name in declarations if kind == "state_var"}
+    inherited = _inherited_declarations(nodes)
+    external_nodes = {}
+    for fn, line, body, parameters in bodies:
+        _extract_edges(fn, line, body, parameters, declarations, inherited, state_names, external_nodes, nodes, edges, issues)
 
-    for path in files:
-        parsed_edges = _extract_edges(project_root, path, functions, function_by_name, state_vars, events)
-        nodes.extend(parsed_edges["nodes"])
-        edges.extend(parsed_edges["edges"])
-
-    return {"language": LANGUAGE, "nodes": nodes, "edges": edges}
+    # Reject collisions before the language-neutral merge can discard a declaration.
+    seen = {}
+    for node in nodes:
+        if seen.setdefault(node["id"], node) != node:
+            raise ValueError(f"conflicting Solidity node id: {node['id']}")
+    diagnostics = [
+        {"file": file, "line": line, "owner_id": owner, "symbol": name, "reason": reason,
+         "candidate_ids": sorted(issues[file, line, owner, name, reason])}
+        for file, line, owner, name, reason in sorted(issues)
+    ]
+    return {"language": LANGUAGE, "nodes": nodes, "edges": edges, "diagnostics": diagnostics}
 
 
 def _iter_files(project_root: Path, include_files: list[Path] | None = None):
@@ -129,162 +134,172 @@ def _edge(edge_type: str, source: str, target: str, file: str, line: int, label:
     }
 
 
-def _strip_comments(line: str, in_block: bool) -> tuple[str, bool]:
-    text = line
-    if in_block:
-        if "*/" not in text:
-            return "", True
-        text = text.split("*/", 1)[1]
-        in_block = False
-    while "/*" in text:
-        before, after = text.split("/*", 1)
-        if "*/" in after:
-            after = after.split("*/", 1)[1]
-            text = before + after
-        else:
-            text = before
-            in_block = True
-            break
-    if "//" in text:
-        text = text.split("//", 1)[0]
-    return text, in_block
+# Mask lexical trivia before locating braces. Keep all line breaks and offsets.
+_TRIVIA = re.compile(r"""//[^\n]*|/\*.*?(?:\*/|\Z)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""", re.S)
+
+
+def _mask(match: re.Match) -> str:
+    token = match.group()
+    # Retain a single opaque operand so a string argument still counts.
+    fill = re.sub(r"[^\n]", " ", token)
+    return fill if token.startswith("/") else token[0] + fill[1:-1] + token[-1]
+
+
+def _owner(node: dict) -> str:
+    return node.get("parent_id") or "file:" + node["file"]
+
+
+def _inherited_declarations(nodes):
+    """Use known base declarations only to detect ambiguity, never to force a target."""
+    contracts = defaultdict(list)
+    members = defaultdict(list)
+    inherited = defaultdict(list)
+    for node in nodes:
+        if node["type"] == "contract_or_module":
+            contracts[node["name"]].append(node)
+        elif node["type"] in {"function", "event"}:
+            members[_owner(node)].append(node)
+    for group in contracts.values():
+        for owner in group:
+            pending, seen = [owner], set()
+            while pending:
+                current = pending.pop()
+                if current["id"] in seen:
+                    continue
+                seen.add(current["id"])
+                if current != owner:
+                    for member in members[current["id"]]:
+                        inherited[owner["id"], member["type"], member["name"]].append(member)
+                for base in current["signature"].partition(" is ")[2].split(","):
+                    name = base.partition("(")[0].strip().split(".")[-1]
+                    pending.extend(contracts.get(name, []))
+    return inherited
+
+
+def _balanced_end(text, start):
+    opening = text[start]
+    closing = {"(": ")", "{": "}"}[opening]
+    depth = 0
+    for i in range(start, len(text)):
+        depth += (text[i] == opening) - (text[i] == closing)
+        if not depth:
+            return i + 1
+    return len(text)
+
+
+def _parameters(signature: str, name: str) -> tuple[dict, set[str]]:
+    """Split only at top-level commas, including for function-typed parameters."""
+    start = signature.index("(")
+    end = _balanced_end(signature, start)
+    parts = []
+    previous = cursor = start + 1
+    while cursor < end:
+        if signature[cursor] == "(":
+            cursor = _balanced_end(signature, cursor)
+            continue
+        if signature[cursor] in ",)":
+            if signature[previous:cursor].strip():
+                parts.append(signature[previous:cursor])
+            previous = cursor + 1
+        cursor += 1
+    types, names = [], set()
+    for part in parts:
+        param = re.sub(r"\b(memory|calldata|storage|indexed)\b", "", part).strip()
+        param = re.sub(r"\s*\.\s*", ".", param)
+        named = re.fullmatch(r"(.+?)\s+([a-zA-Z_]\w*)", param)
+        if named and named[2] not in {"payable", "internal", "external", "pure", "view"}:
+            names.add(named[2])
+            param = named[1]
+        types.append(re.sub(r"\s+", "", param))
+    returns = re.search(r"\breturns\s*\(([^()]*)\)", signature[end:])
+    if returns:
+        for part in returns[1].split(","):
+            named = re.search(r"\s+([a-zA-Z_]\w*)\s*$", part.strip())
+            if named and named[1] not in {"memory", "storage", "calldata", "payable"}:
+                names.add(named[1])
+    return {"normalized_signature": f"{name}({','.join(types)})", "parameter_count": len(types)}, names
 
 
 def _parse_file(project_root: Path, path: Path) -> dict:
     rel = _rel(project_root, path)
-    lines = path.read_text(errors="ignore").splitlines()
-    nodes: list[dict] = []
-    functions: list[dict] = []
-    contracts: list[dict] = []
-    state_vars: dict[str, dict] = {}
-    events: dict[str, dict] = {}
-    brace_depth = 0
-    current_contract: dict | None = None
-    pending_contract: dict | None = None
-    in_block_comment = False
-    in_function_until = 0
+    text = _TRIVIA.sub(_mask, "\n".join(path.read_text(encoding="utf-8").splitlines()))
+    breaks = [m.start() for m in re.finditer("\n", text)]
 
-    for idx, raw in enumerate(lines, start=1):
-        line, in_block_comment = _strip_comments(raw, in_block_comment)
-        stripped = line.strip()
-        contract_match = re.search(r"\b(?:abstract\s+)?(contract|library|interface)\s+([A-Za-z_][A-Za-z0-9_]*)", stripped)
-        if contract_match:
-            name = contract_match.group(2)
-            contract_id = _stable_id("contract", rel, name, idx)
-            current_contract = {
-                "id": contract_id,
-                "name": name,
-                "kind": contract_match.group(1),
-                "start": idx,
-                "depth": brace_depth + line.count("{") - line.count("}"),
-            }
-            pending_contract = current_contract
-            node = _node(
-                "contract_or_module",
-                LANGUAGE,
-                rel,
-                name,
-                stripped or name,
-                idx,
-                idx,
-                "medium",
-                LANGUAGE,
-                id=contract_id,
-                metadata={"kind": contract_match.group(1)},
-            )
-            nodes.append(node)
-            contracts.append(node)
+    def line(pos):
+        return 1 + bisect_right(breaks, pos)
 
-        if current_contract and idx > in_function_until:
-            event_match = re.search(r"\bevent\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", stripped)
-            if event_match:
-                name = event_match.group(1)
-                event_id = _stable_id("event", rel, current_contract["name"], name, idx)
-                event_node = _node(
-                    "event",
-                    LANGUAGE,
-                    rel,
-                    name,
-                    stripped,
-                    idx,
-                    idx,
-                    "medium",
-                    LANGUAGE,
-                    id=event_id,
-                    parent_id=current_contract["id"],
-                )
-                nodes.append(event_node)
-                events[name] = event_node
+    nodes, bodies = [], []
+    declarations = defaultdict(list)
+    contract = function = None
+    depth = start = 0
+    # Only parse declarations at file level or directly inside the contract.
+    for match in re.finditer(r"[{};]", text):
+        pos, delimiter = match.start(), match.group()
+        previous, start = start, pos + 1
+        if delimiter == "}":
+            depth -= 1
+            if function and depth == int(contract is not None):
+                function["end_line"] = line(pos)
+                bodies.append((function, line(body_start - 1), text[body_start:pos], parameters))
+                function = None
+            if depth == 0:
+                contract = None
+            continue
+        outer = depth == int(contract is not None)
+        if delimiter == "{":
+            depth += 1
+        if not outer:
+            continue
+        segment = text[previous:pos]
+        idx = line(previous + len(segment) - len(segment.lstrip()))
+        sig = " ".join(segment.split())
+        head = re.match(r"(?:abstract )?(contract|library|interface) ([a-zA-Z_]\w*)", sig)
+        if head and delimiter == "{" and not contract:
+            name = head[2]
+            contract = _node("contract_or_module", LANGUAGE, rel, name, sig, idx, line(pos), "medium", LANGUAGE,
+                             id=_stable_id("contract", rel, name, idx), metadata={"kind": head[1]})
+            nodes.append(contract)
+            continue
+        parent = contract["id"] if contract else None
+        owner_name = contract["name"] if contract else "file"
+        fn = re.match(r"(?:function ([a-zA-Z_]\w*)|constructor)\s*\(", sig)
+        event = re.match(r"event ([a-zA-Z_]\w*)\s*\(", sig)
+        if contract and contract["metadata"]["kind"] == "interface" and not event:
+            continue
+        if fn:
+            name = fn[1] or "constructor"
+            metadata, parameters = _parameters(sig, name)
+            qualifiers = sig[_balanced_end(sig, sig.index("(")):].partition("returns")[0]
+            visibility = _visibility(qualifiers)
+            metadata.update(contract=owner_name if contract else None,
+                            entry_point=visibility in {"external", "public"} and not re.search(r"\b(view|pure)\b", qualifiers))
+            node = _node("function", LANGUAGE, rel, name, sig, idx, line(pos), "medium", LANGUAGE,
+                         id=_stable_id("function", rel, owner_name, name, idx), parent_id=parent,
+                         visibility=visibility, metadata=metadata)
+            if delimiter == "{":
+                function, body_start = node, start
+            else:
+                metadata["declaration_only"] = True
+        elif event:
+            name = event[1]
+            metadata, _ = _parameters(sig, name)
+            node = _node("event", LANGUAGE, rel, name, sig + ";", idx, line(pos), "medium", LANGUAGE,
+                         id=_stable_id("event", rel, owner_name, name, idx), parent_id=parent, metadata=metadata)
+        elif contract and delimiter == ";" and (name := _extract_state_var_name(sig + ";")):
+            node = _node("state_var", LANGUAGE, rel, name, sig + ";", idx, line(pos), "medium", LANGUAGE,
+                         id=_stable_id("state", rel, owner_name, name), parent_id=parent)
+        else:
+            continue
+        nodes.append(node)
+        declarations[_owner(node), node["type"], name].append(node)
 
-            state_name = _extract_state_var_name(stripped)
-            top_level_in_contract = brace_depth <= 1 and current_contract is not None
-            if state_name and top_level_in_contract:
-                state_id = _stable_id("state", rel, current_contract["name"], state_name)
-                state_node = _node(
-                    "state_var",
-                    LANGUAGE,
-                    rel,
-                    state_name,
-                    stripped,
-                    idx,
-                    idx,
-                    "medium",
-                    LANGUAGE,
-                    id=state_id,
-                    parent_id=current_contract["id"],
-                )
-                nodes.append(state_node)
-                state_vars[state_name] = state_node
-
-        function_match = re.search(r"\b(function|constructor)\s*([A-Za-z_][A-Za-z0-9_]*)?\s*\(", stripped)
-        if function_match:
-            if current_contract and current_contract.get("kind") == "interface":
-                brace_depth += line.count("{") - line.count("}")
-                continue
-            fn_name = function_match.group(2) or "constructor"
-            signature_lines = [stripped]
-            end_line, signature = _scan_function_signature(lines, idx, signature_lines)
-            body_end = _find_block_end(lines, idx)
-            if body_end < idx:
-                body_end = end_line
-            visibility = _visibility(signature)
-            fn_id = _stable_id("function", rel, current_contract["name"] if current_contract else "file", fn_name, idx)
-            fn_node = _node(
-                "function",
-                LANGUAGE,
-                rel,
-                fn_name,
-                signature.strip(),
-                idx,
-                body_end,
-                "medium",
-                LANGUAGE,
-                id=fn_id,
-                parent_id=current_contract["id"] if current_contract else None,
-                visibility=visibility,
-                metadata={
-                    "contract": current_contract["name"] if current_contract else None,
-                    "entry_point": visibility in {"external", "public"} and " view " not in f" {signature} " and " pure " not in f" {signature} ",
-                },
-            )
-            nodes.append(fn_node)
-            functions.append(fn_node)
-            in_function_until = max(in_function_until, body_end)
-
-        brace_depth += line.count("{") - line.count("}")
-        if pending_contract and brace_depth <= 0:
-            pending_contract = None
-            current_contract = None
-
-    return {"nodes": nodes, "functions": functions, "contracts": contracts, "state_vars": state_vars, "events": events}
+    return {"nodes": nodes, "bodies": bodies, "declarations": declarations}
 
 
 def _extract_state_var_name(stripped: str) -> str | None:
     if not stripped or not stripped.endswith(";"):
         return None
     if any(stripped.startswith(prefix) for prefix in ("using ", "import ", "pragma ", "event ", "error ", "modifier ", "function ", "constructor ")):
-        return None
-    if "(" in stripped and not stripped.startswith("mapping"):
         return None
     statement = stripped[:-1].strip()
     if statement.startswith("mapping"):
@@ -293,8 +308,8 @@ def _extract_state_var_name(stripped: str) -> str | None:
             statement,
         )
         return match.group(1) if match else None
-    left = re.split(r"\s=\s", statement, maxsplit=1)[0].strip()
-    if not left:
+    left = statement.partition("=")[0].strip()
+    if not left or "(" in left:
         return None
     match = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\]\s*)*$", left)
     if not match:
@@ -305,35 +320,6 @@ def _extract_state_var_name(stripped: str) -> str | None:
     return name
 
 
-def _scan_function_signature(lines: list[str], start: int, signature_lines: list[str]) -> tuple[int, str]:
-    idx = start
-    paren = signature_lines[0].count("(") - signature_lines[0].count(")")
-    while idx < len(lines) and "{" not in signature_lines[-1] and ";" not in signature_lines[-1]:
-        if paren <= 0 and (" external" in f" {signature_lines[-1]}" or " public" in f" {signature_lines[-1]}" or " internal" in f" {signature_lines[-1]}" or " private" in f" {signature_lines[-1]}"):
-            break
-        idx += 1
-        piece = lines[idx - 1].strip()
-        signature_lines.append(piece)
-        paren += piece.count("(") - piece.count(")")
-    return idx, " ".join(signature_lines)
-
-
-def _find_block_end(lines: list[str], start: int) -> int:
-    depth = 0
-    seen_open = False
-    in_block_comment = False
-    for idx in range(start, len(lines) + 1):
-        line, in_block_comment = _strip_comments(lines[idx - 1], in_block_comment)
-        if "{" in line:
-            seen_open = True
-        depth += line.count("{") - line.count("}")
-        if seen_open and depth <= 0:
-            return idx
-        if ";" in line and not seen_open:
-            return idx
-    return len(lines)
-
-
 def _visibility(signature: str) -> str:
     for visibility in ("external", "public", "internal", "private"):
         if re.search(rf"\b{visibility}\b", signature):
@@ -341,90 +327,138 @@ def _visibility(signature: str) -> str:
     return "default"
 
 
-def _extract_edges(project_root: Path, path: Path, functions: list[dict], function_by_name: dict[str, list[dict]], state_vars: dict[str, dict], events: dict[str, dict]) -> dict:
-    rel = _rel(project_root, path)
-    lines = path.read_text(errors="ignore").splitlines()
-    new_nodes: list[dict] = []
-    edges: list[dict] = []
-    external_nodes: dict[str, dict] = {}
+# Simple lexical declarations, including local user-defined types and array types.
+_LOCAL = re.compile(
+    r"(?:^|[;{}(,])\s*(?!(?:emit|return|revert|delete|new|else|if)\b)"
+    r"(?:[A-Za-z_]\w*(?:\.\w+)*(?:\s*\[[^\]]*\])*|mapping\s*\([^)]*\))"
+    r"\s+(?:(?:memory|storage|calldata|payable)\s+)*([A-Za-z_]\w*)\b"
+)
+_CALL = re.compile(r"\b([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\(")
+_BUILTIN = re.compile(r"(?:u?int\d*|bytes\d*|bool|string|address|payable|type|keccak256|sha256|blockhash|assert)")
 
-    for fn in [item for item in functions if item["file"] == rel]:
-        body = lines[fn["start_line"] - 1 : fn["end_line"]]
-        for offset, raw in enumerate(body, start=fn["start_line"]):
-            code = raw.split("//", 1)[0].strip()
-            if not code:
+
+def _extract_edges(fn, start_line, body, parameters, declarations, inherited, state_names,
+                   external_nodes, nodes, edges, issues):
+    rel, owner = fn["file"], _owner(fn)
+    scopes = [parameters]
+
+    def diagnose(symbol, reason, options=()):
+        issues[rel, line, owner, symbol, reason].update(item["id"] for item in options)
+
+    # Keep line numbers while excluding unsupported assembly and bounding for-loop locals.
+    for match in reversed(list(re.finditer(r"\bassembly[^{};]*\{|\bfor\s*\(", body))):
+        end = _balanced_end(body, match.end() - 1)
+        if match.group().startswith("assembly"):
+            line = start_line + body.count("\n", 0, match.start())
+            diagnose("assembly", "unsupported")
+            body = body[:match.start()] + "\n" * body.count("\n", match.start(), end) + body[end:]
+        else:
+            end += len(body[end:]) - len(body[end:].lstrip())
+            if end < len(body) and body[end] == "{":
+                end = _balanced_end(body, end)
+            else:
+                end = body.find(";", end) + 1 or len(body)
+            body = body[:match.start()] + "{" + body[match.start():end] + "}" + body[end:]
+
+    local = {m.start(1) for m in _LOCAL.finditer(body)}
+    offset = 0
+    for line, raw in enumerate(body.split("\n"), start=start_line):
+        code = raw.strip()
+        column = offset + len(raw) - len(raw.lstrip())
+        offset += len(raw) + 1
+        if not code:
+            continue
+        hidden = set()
+        states = {}
+
+        def identifier(match):
+            name = match.group()
+            if name == "{":
+                scopes.append(set())
+            elif name == "}":
+                if len(scopes) > 1:
+                    scopes.pop()
+            elif not code[:match.start()].rstrip().endswith("."):
+                if column + match.start() in local:
+                    scopes[-1].add(name)
+                options = declarations.get((owner, "state_var", name), [])
+                if any(name in scope for scope in scopes):
+                    hidden.add(match.start())
+                    if options:
+                        diagnose(name, "shadowing", options)
+                    return " " * len(name)
+                if name in state_names:
+                    if len(options) == 1:
+                        states[name] = options[0]
+                    else:
+                        diagnose(name, "ambiguous" if options else "unresolved", options)
+            return name
+
+        visible = re.sub(r"[{}]|\b[A-Za-z_]\w*", identifier, code)
+        # A field of another object is not a reference to an identically named state variable.
+        visible = re.sub(r"\.\s*\w+", ".", visible)
+        guard = None
+        if _is_guard_line(code):
+            guard = _node("guard", LANGUAGE, rel, f"{fn['name']} guard", code, line, line,
+                          "medium", LANGUAGE, id=_stable_id("guard", rel, fn["name"], line), parent_id=fn["id"])
+            nodes.append(guard)
+            edges.append(_edge("guards", fn["id"], guard["id"], rel, line, code))
+        for name, state in states.items():
+            if _is_state_write(visible, name):
+                edges.append(_edge("writes", fn["id"], state["id"], rel, line, code))
+            elif guard:
+                edges.append(_edge("guards", guard["id"], state["id"], rel, line, name))
+            else:
+                edges.append(_edge("reads", fn["id"], state["id"], rel, line, code))
+        transition = _state_transition(visible, states)
+        if transition:
+            edges.append(_edge("state_transition", fn["id"], states[transition[0]]["id"], rel, line, code))
+
+        for call in _CALL.finditer(code):
+            name = re.sub(r"\s+", "", call[1])
+            if name in KEYWORD_CALLS or _BUILTIN.fullmatch(name):
                 continue
-
-            guard_node = None
-            if _is_guard_line(code):
-                guard_id = _stable_id("guard", rel, fn["name"], offset)
-                guard_node = _node(
-                    "guard",
-                    LANGUAGE,
-                    rel,
-                    f"{fn['name']} guard",
-                    code,
-                    offset,
-                    offset,
-                    "medium",
-                    LANGUAGE,
-                    id=guard_id,
-                    parent_id=fn["id"],
-                )
-                new_nodes.append(guard_node)
-                edges.append(_edge("guards", fn["id"], guard_id, rel, offset, code))
-
-            for state_name, state_node in state_vars.items():
-                if not re.search(rf"\b{re.escape(state_name)}\b", code):
-                    continue
-                if _is_state_write(code, state_name):
-                    edges.append(_edge("writes", fn["id"], state_node["id"], rel, offset, code))
-                elif guard_node:
-                    edges.append(_edge("guards", guard_node["id"], state_node["id"], rel, offset, state_name, "medium"))
-                else:
-                    edges.append(_edge("reads", fn["id"], state_node["id"], rel, offset, code))
-
-            transition = _state_transition(code, state_vars)
-            if transition:
-                state_name, label = transition
-                edges.append(_edge("state_transition", fn["id"], state_vars[state_name]["id"], rel, offset, label))
-
-            event_match = re.search(r"\bemit\s+([A-Za-z_][A-Za-z0-9_]*)\b", code)
-            if event_match and event_match.group(1) in events:
-                edges.append(_edge("emits", fn["id"], events[event_match.group(1)]["id"], rel, offset, code))
-
-            for call_name in _call_names(code):
-                base_name = call_name.split(".")[-1]
-                if base_name in KEYWORD_CALLS:
-                    continue
-                if "." in call_name:
-                    ext_node = external_nodes.get(call_name)
-                    if not ext_node:
-                        ext_id = _stable_id("external", rel, call_name)
-                        ext_node = _node(
-                            "external_symbol",
-                            LANGUAGE,
-                            rel,
-                            call_name,
-                            call_name,
-                            offset,
-                            offset,
-                            "low",
-                            LANGUAGE,
-                            id=ext_id,
-                            parent_id=fn["id"],
-                        )
-                        external_nodes[call_name] = ext_node
-                        new_nodes.append(ext_node)
-                    edges.append(_edge("external_call", fn["id"], ext_node["id"], rel, offset, code, "low"))
-                    if base_name in TRANSFER_METHODS or "{value:" in code or ".value(" in code:
-                        edges.append(_edge("transfers_value", fn["id"], ext_node["id"], rel, offset, code, "low"))
-                else:
-                    candidates = [target for target in function_by_name.get(base_name, []) if target["id"] != fn["id"]]
-                    if candidates:
-                        edges.append(_edge("calls", fn["id"], candidates[0]["id"], rel, offset, code, "medium"))
-
-    return {"nodes": new_nodes, "edges": edges}
+            prefix = code[:call.start()].rstrip()
+            if "." in name:
+                target = external_nodes.get((rel, name))
+                if target is None:
+                    target = _node("external_symbol", LANGUAGE, rel, name, name, line, line, "low", LANGUAGE,
+                                   id=_stable_id("external", rel, name), parent_id=fn["id"])
+                    external_nodes[rel, name] = target
+                    nodes.append(target)
+                edges.append(_edge("external_call", fn["id"], target["id"], rel, line, code, "low"))
+                if name.split(".")[-1] in TRANSFER_METHODS or "{value:" in code or ".value(" in code:
+                    edges.append(_edge("transfers_value", fn["id"], target["id"], rel, line, code, "low"))
+                continue
+            kind = "event" if re.search(r"\bemit$", prefix) else "function"
+            options = declarations.get((owner, kind, name), [])
+            if call.start() in hidden:
+                diagnose(name, "shadowing", options)
+                continue
+            if prefix.endswith(".") or re.search(r"\b(?:new|revert)$", prefix):
+                diagnose(name, "unsupported", options)
+                continue
+            bases = inherited.get((owner, kind, name), [])
+            args = re.match(r"([^(){}\[\]]*)\)", code[call.end():])
+            if args:
+                arity = len(args[1].split(",")) if args[1].strip() else 0
+                options = [node for node in options if node["metadata"]["parameter_count"] == arity]
+                bases = [node for node in bases if node["metadata"]["parameter_count"] == arity]
+            elif len(options) > 1:
+                diagnose(name, "unsupported", options)
+                continue
+            if options and bases:
+                diagnose(name, "ambiguous", options + bases)
+                continue
+            if len(options) != 1:
+                diagnose(name, "ambiguous" if options else "unresolved", options or bases)
+                continue
+            target = options[0]
+            if target.get("visibility") == "external" or target["metadata"].get("declaration_only"):
+                diagnose(name, "unsupported", options)
+                continue
+            relation = "emits" if kind == "event" else "calls"
+            edges.append(_edge(relation, fn["id"], target["id"], rel, line, code))
 
 
 def _is_guard_line(code: str) -> bool:
@@ -434,24 +468,15 @@ def _is_guard_line(code: str) -> bool:
 def _is_state_write(code: str, state_name: str) -> bool:
     escaped = re.escape(state_name)
     return bool(
-        re.search(rf"\b{escaped}\b\s*(?:\[[^\]]+\]\s*)?(?:=|\+=|-=|\*=|/=|%=)", code)
-        or re.search(rf"(?:\+\+|--)\s*\b{escaped}\b|\b{escaped}\b\s*(?:\+\+|--)", code)
+        re.search(rf"\b{escaped}\b\s*(?:\[[^\]]+\]\s*)*(?:=(?!=)|(?:[+\-*/%&|^]|<<|>>)=|\+\+|--)", code)
+        or re.search(rf"(?:\+\+|--)\s*\b{escaped}\b", code)
         or re.search(rf"\bdelete\s+{escaped}\b", code)
     )
 
 
 def _state_transition(code: str, state_vars: dict[str, dict]) -> tuple[str, str] | None:
     for state_name in state_vars:
-        if re.search(rf"\b{re.escape(state_name)}\b\s*(?:==|!=)\s*[^);]+", code) and re.search(rf"\b{re.escape(state_name)}\b\s*=", code):
+        symbol = rf"\b{re.escape(state_name)}\b\s*"
+        if re.search(symbol + r"(?:==|!=)\s*[^);]+", code) and re.search(symbol + r"=(?!=)", code):
             return state_name, code
     return None
-
-
-def _call_names(code: str) -> list[str]:
-    names = []
-    for match in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)\s*\(", code):
-        name = match.group(1)
-        if name in KEYWORD_CALLS:
-            continue
-        names.append(name)
-    return names

@@ -13,6 +13,10 @@ Detection priority:
 5. npm test fallback: `package.json` with a `test` script -> `npm test`.
 6. Truffle: `truffle-config.js` or `truffle.js` -> `npx truffle compile`.
 
+Each preflight invalidates the previous `preflight.json` before checking the run. Match the manifest runtime, using an explicit runtime or detection for older manifests that lack it. A conflicting override or missing tool exits 2. Invalid input, a changed input digest or a failed build exits 1. An interrupted attempt leaves no reusable success.
+
+Check the Kai inputs before and after the build or skip. On success clear the previous blocker and save a fresh `attempt_id` and `kai_sha256`. A successful build uses `passed`, `skip_local_build: false` and `local-build`. Recollect against the new attempt.
+
 If the build tool is missing or the command fails:
 
 - Stop the skill.

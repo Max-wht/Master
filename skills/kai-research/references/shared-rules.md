@@ -1,11 +1,10 @@
 # Shared Rules
 
-- Search for candidate vulnerabilities only. Do not write PoCs, patch target contracts, or claim final exploit truth.
-- Use source lines as evidence. Prefer hypotheses with concrete files, line ranges, state variables, and call paths.
-- Treat Jay graph data as navigation, not proof. Confirm every important claim against the source included in the bundle.
-- Read `runtime-semantics.md` before applying EVM vocabulary to Move or Anchor. Use runtime-native terms in evidence and attack sketches.
-- For Move, reason in terms of entry functions, signer/resource/capability ownership, type identity, object/resource movement, abort codes, and package/module boundaries.
-- For Anchor, reason in terms of instruction handlers, account constraints, signer bits, PDA seeds/bump, account owner/discriminator, CPI targets, token program/mint/account ownership, and lamport/token deltas.
-- Do not assign severity. Use only `low`, `medium`, or `high` hypothesis confidence.
-- Include why each candidate might be a false positive; this is required signal, not optional caution.
-- Ignore style issues, gas-only notes, generic centralization complaints, and findings that need only malicious governance unless the assigned specialty explicitly asks for trust-boundary gaps.
+- Record candidate observations only. Do not change target code, create PoCs, assign severity or decide submission. Use only `low`, `medium` or `high` for confidence in the observation. Agreement between agents cannot establish correctness.
+- Respect the authorized scope and delivery rules first, then confirmed project facts, then the specialist prompt. With a project model, use the run's frozen `context.json`. Cite each relevant assumption and its source or mark missing facts “not provided”. Preserve both sources when a specification conflicts with code. Never infer a project role from a specialist number or a business promise from a variable name.
+- Start with the assigned bundle. Use the run's Jay graph for navigation and check cited source lines against the files and SHA-256 digests in `inputs.json`. Classic includes the full authorized source. Scoped tasks use the index and shared `source.md` to check one goal and property. Consult dependencies only within the manifest's `scope_files` and record their paths and lines separately. Reading a dependency does not assign it to the task or establish coverage. Leave other agents' drafts alone.
+- If a needed file is outside the authorized scope, record the missing material without opening it. If a digest differs, stop and report the changed input. Never edit a frozen snapshot. A required open assumption rules out `consistent`. When evidence is missing, record the exact gap under Validation Queue and use `needs_context` for scoped tasks.
+- Identify the location, observed behavior, actor and relevant state. Keep ordinary and trusted roles separate. Distinguish an intermediate change or revert from a lasting effect.
+- Read `runtime-semantics.md` for runtime-native vocabulary, including Move signer, resource and capability ownership and Anchor signer, owner, PDA, CPI and token account constraints.
+- Record supporting evidence, the strongest counterevidence, why it matters and what remains unknown. Missing evidence alone cannot disprove a claim. A familiar pattern or library name cannot settle it either.
+- Exclude style, gas-only and generic governance observations unless the assignment expressly covers the relevant boundary. A review can find no discrepancy. Put unresolved questions and cross-specialty handoffs in Validation Queue with the required material. Never assume another reviewer has completed a check.

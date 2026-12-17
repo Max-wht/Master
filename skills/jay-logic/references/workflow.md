@@ -4,6 +4,8 @@ Use Jay Logic as an audit navigation layer.
 
 ## Recommended Reading Order
 
+For an existing Kai run, first locate `jay_snapshot` through that run's `spawn-manifest.json`. Verify `inputs_sha256` against `inputs.json`, then compare the snapshot graph and current in-scope sources with their recorded SHA-256 digests. Stop on a mismatch. Old line numbers may be stale. Use a new run for changed source and keep the original snapshot intact. The `jay_output` path tracks the latest copy only.
+
 1. `functions.md`: identify high-value functions and their state/external dependencies.
 2. `entry-flows.md`: follow callable functions to state writes and external calls.
 3. `line-links.tsv`: answer line-specific relation questions.
@@ -18,6 +20,8 @@ Use Jay Logic as an audit navigation layer.
 - `guards` points from a function to a guard node such as `require`, `assert`, or `if ... revert`.
 - `precondition_written_by` links a writer function to a guarded function when one function writes state used by another function's guard.
 - Runtime details are stored in node metadata. For Move, check entry/resource/capability fields. For Anchor, check context/account/PDA/signer/CPI fields.
+
+For Solidity, consult `resolution.json` before drawing conclusions from a missing edge. Lexical analysis can miss references, and ambiguous overloads, inheritance or local shadowing can prevent a binding. Inspect the source even when the diagnostics list is empty. A dotted call remains a low-confidence external reference. A view or pure function can still appear in the graph while being absent from entry flows.
 
 ## Audit Use
 

@@ -36,6 +36,8 @@ Optional fields:
 - `visibility`: language-specific callable visibility.
 - `metadata`: adapter-specific facts that do not affect schema compatibility.
 
+Solidity functions and events can carry `normalized_signature` and `parameter_count` in metadata. Parameter count narrows simple overload sets. The adapter does not infer argument types. A boolean `entry_point` overrides visibility for a Solidity-only graph.
+
 ## Edges
 
 Required edge fields:
@@ -61,3 +63,11 @@ Each line link maps a source line to graph ids:
 - `edge_ids`
 
 For a function body line, the function node should appear in `node_ids`. For a guard/call/write/read line, the relevant edge id should appear in `edge_ids`.
+
+## Structural validation
+
+Solidity builds check nonempty parent references, edge endpoints and positive integer line ranges against the source. Each node and edge must appear on every line of its inclusive range. The complete reverse index, including sorted ID lists, must equal the index rebuilt from the graph. All five counts in `stats` must match the graph. Offline `validate --strict` performs the same structural checks without reading source paths or checking source length. Ordinary `validate` remains available for old graphs.
+
+## Solidity resolution
+
+The separate `resolution.json` has `schema_version: "1.0.0"` and a `diagnostics` array, possibly empty. Entries carry `file`, `line`, `owner_id`, `symbol`, `reason` and sorted unique `candidate_ids`. The reason can be `ambiguous`, `unresolved`, `shadowing` or `unsupported`. Sort records by file, line, owner, symbol and reason. The graph itself retains the v1 top-level fields.

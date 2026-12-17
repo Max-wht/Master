@@ -28,6 +28,8 @@ python3 "$SKILL_DIR/scripts/jay_logic.py" build <project-root> --out MasterWu/Ja
 
 ## Workflow
 
+For a standalone build, use the paths below. For a Kai run, read the corresponding files under `MasterWu/Kai/runs/<run-id>/jay/` instead. For example, after preparing `review-02`, look up an earlier reference in `MasterWu/Kai/runs/review-01/jay/jay-logic.json`. The latest copy at `MasterWu/Jay/` or Kai's `--jay-out` may cover a different scope.
+
 1. Build the canonical graph with `scripts/jay_logic.py build`.
 2. Read `MasterWu/Jay/functions.md` first for the function-by-function audit map.
 3. Use `MasterWu/Jay/line-links.tsv` when the user asks which logic is related to a specific line.
@@ -46,6 +48,9 @@ The build command writes:
 - `MasterWu/Jay/call-graph.mmd` - Mermaid function call graph.
 - `MasterWu/Jay/storage-flow.mmd` - Mermaid state/resource flow graph.
 - `MasterWu/Jay/entry-flows.md` - entry-oriented paths from callable functions to state, guards, and external calls.
+- `MasterWu/Jay/resolution.json` records Solidity resolution diagnostics, including an empty array when no uncertainty was detected. Other runtimes do not require this file.
+
+Solidity extraction resolves simple references within a declaration's owner. Ambiguous overloads, shadowing and unsupported inheritance require source review. The lexical adapter does not provide full type inference. Solidity builds check source line bounds. For an offline structural check of a saved graph, run `python3 "$SKILL_DIR/scripts/jay_logic.py" validate <graph.json> --strict`. This checks references, ranges, statistics and the complete reverse index. It cannot confirm source identity or business behavior.
 
 ## Language Strategy
 

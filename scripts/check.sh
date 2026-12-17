@@ -130,4 +130,8 @@ while IFS= read -r skill_dir; do
   checked=$((checked + 1))
 done < <(selected_skill_dirs)
 
+if [[ "$SKILL_FILTER" == "all" ]]; then
+  "$PYTHON" "$ROOT/tests/test_pipeline_contract.py"
+fi
+
 echo "MasterWu skill checks passed ($checked skill(s))"

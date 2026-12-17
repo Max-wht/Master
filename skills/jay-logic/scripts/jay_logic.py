@@ -66,11 +66,20 @@ def main() -> int:
     validate_parser = subparsers.add_parser("validate", help="Validate a jay-logic.json file")
     validate_parser.add_argument("json_path", type=Path)
 
+    validate_parser.add_argument("--strict", action="store_true", help="Recompute the v1 index and stats offline")
     args = parser.parse_args()
+    try:
+        return dispatch(args)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f"{args.command}: {exc}", file=sys.stderr)
+        return 1
+
+
+def dispatch(args: argparse.Namespace) -> int:
     if args.command == "build":
         return command_build(args.project_root, args.out, args.lang, args.files)
     if args.command == "validate":
-        return command_validate(args.json_path)
+        return command_validate(args.json_path, strict=args.strict)
     return 1
 
 
@@ -94,11 +103,13 @@ def command_build(project_root: Path, out: str, lang: str, files: list[str] | No
     nodes: list[dict] = []
     edges: list[dict] = []
     languages: list[str] = []
+    diagnostics = []
     for adapter in selected:
         result = adapter.collect(project_root, include_files=include_files)
         languages.append(result["language"])
         nodes.extend(result["nodes"])
         edges.extend(result["edges"])
+        diagnostics.extend(result.get("diagnostics", []))
 
     nodes = dedupe_by_id(nodes)
     edges = dedupe_by_id(edges)
@@ -113,22 +124,27 @@ def command_build(project_root: Path, out: str, lang: str, files: list[str] | No
         "nodes": nodes,
         "edges": edges,
         "line_links": line_links,
-        "stats": {
-            "nodes": len(nodes),
-            "edges": len(edges),
-            "functions": sum(1 for node in nodes if node["type"] == "function"),
-            "state_vars": sum(1 for node in nodes if node["type"] == "state_var"),
-            "guards": sum(1 for node in nodes if node["type"] == "guard"),
-        },
+        "stats": graph_stats(nodes, edges),
     }
 
-    errors = validate_graph(graph)
+    strict = "solidity" in languages
+    source_lines = None
+    if strict:
+        source_lines = {}
+        for name in {item["file"] for items in (nodes, edges) for item in items}:
+            source = (project_root / name).resolve()
+            if not source.is_relative_to(project_root):
+                raise ValueError(f"source outside project: {name}")
+            source_lines[name] = len(source.read_text(encoding="utf-8").splitlines())
+    errors = validate_graph(graph, strict=strict, source_lines=source_lines)
     if errors:
         for error in errors:
             print(error, file=sys.stderr)
         return 1
 
     write_json(output_dir / "jay-logic.json", graph)
+    if "solidity" in languages:
+        write_json(output_dir / "resolution.json", {"schema_version": SCHEMA_VERSION, "diagnostics": diagnostics})
     (output_dir / "functions.md").write_text(render_functions(graph), encoding="utf-8")
     (output_dir / "line-links.tsv").write_text(render_line_links(graph), encoding="utf-8")
     (output_dir / "call-graph.mmd").write_text(render_call_graph(graph), encoding="utf-8")
@@ -138,9 +154,9 @@ def command_build(project_root: Path, out: str, lang: str, files: list[str] | No
     return 0
 
 
-def command_validate(json_path: Path) -> int:
+def command_validate(json_path: Path, *, strict=False) -> int:
     graph = json.loads(json_path.read_text(encoding="utf-8"))
-    errors = validate_graph(graph)
+    errors = validate_graph(graph, strict=strict)
     if errors:
         for error in errors:
             print(error, file=sys.stderr)
@@ -256,7 +272,18 @@ def build_line_links(nodes: list[dict], edges: list[dict]) -> list[dict]:
     ]
 
 
-def validate_graph(graph: dict) -> list[str]:
+def graph_stats(nodes: list[dict], edges: list[dict]) -> dict:
+    return {
+        "nodes": len(nodes), "edges": len(edges),
+        "functions": sum(node["type"] == "function" for node in nodes),
+        "state_vars": sum(node["type"] == "state_var" for node in nodes),
+        "guards": sum(node["type"] == "guard" for node in nodes),
+    }
+
+
+def validate_graph(graph: dict, *, strict=False, source_lines=None) -> list[str]:
+    if not isinstance(graph, dict):
+        return ["expected graph object"]
     errors: list[str] = []
     for field in ("schema_version", "generated_at", "project_root", "languages", "nodes", "edges", "line_links", "stats"):
         if field not in graph:
@@ -264,8 +291,12 @@ def validate_graph(graph: dict) -> list[str]:
     if errors:
         return errors
 
+    if any(not isinstance(graph[key], list) for key in ("nodes", "edges", "line_links")):
+        return ["nodes, edges and line_links must be arrays"]
     node_ids = set()
     for idx, node in enumerate(graph["nodes"]):
+        if not isinstance(node, dict):
+            return [f"node[{idx}] must be an object"]
         missing = REQUIRED_NODE_FIELDS - set(node)
         if missing:
             errors.append(f"node[{idx}] missing fields: {sorted(missing)}")
@@ -274,11 +305,18 @@ def validate_graph(graph: dict) -> list[str]:
         if node.get("id") in node_ids:
             errors.append(f"duplicate node id: {node.get('id')}")
         node_ids.add(node.get("id"))
-        if int(node.get("start_line", 0)) <= 0 or int(node.get("end_line", 0)) < int(node.get("start_line", 0)):
-            errors.append(f"node[{idx}] invalid line range: {node.get('id')}")
+        if not strict:
+            try:
+                start, end = int(node.get("start_line", 0)), int(node.get("end_line", 0))
+            except (TypeError, ValueError, OverflowError):
+                start = end = 0
+            if not 1 <= start <= end:
+                errors.append(f"node[{idx}] invalid line range: {node.get('id')}")
 
     edge_ids = set()
     for idx, edge in enumerate(graph["edges"]):
+        if not isinstance(edge, dict):
+            return [f"edge[{idx}] must be an object"]
         missing = REQUIRED_EDGE_FIELDS - set(edge)
         if missing:
             errors.append(f"edge[{idx}] missing fields: {sorted(missing)}")
@@ -291,6 +329,38 @@ def validate_graph(graph: dict) -> list[str]:
         if edge.get("id") in edge_ids:
             errors.append(f"duplicate edge id: {edge.get('id')}")
         edge_ids.add(edge.get("id"))
+    if errors or not strict:
+        return errors
+
+    if graph["schema_version"] != SCHEMA_VERSION:
+        errors.append("unsupported schema_version")
+    for node in graph["nodes"]:
+        parent = node.get("parent_id")
+        if parent not in (None, "") and parent not in node_ids:
+            errors.append(f"unknown parent_id {parent} for {node['id']}")
+    links = graph["line_links"]
+    for kind in ("nodes", "edges"):
+        for i, item in enumerate(graph[kind]):
+            file = item["file"]
+            if not all(isinstance(value, str) and value.strip() for value in (file, item["id"])):
+                errors.append(f"{kind}[{i}]: file and id must be nonempty strings")
+                continue
+            start, end = item["start_line"], item["end_line"]
+            if type(start) is not int or type(end) is not int or not 1 <= start <= end:
+                errors.append(f"{kind}[{i}]: invalid line range")
+            elif source_lines is not None and end > source_lines.get(file, 0):
+                errors.append(f"{kind}[{i}]: line range outside source {file}")
+            elif end - start + 1 > len(links):
+                # Reject impossible ranges before expanding an untrusted offline index.
+                errors.append(f"{kind}[{i}]: line_links do not cover line range")
+    stats = graph["stats"]
+    for name, count in graph_stats(graph["nodes"], graph["edges"]).items():
+        if not isinstance(stats, dict) or type(stats.get(name)) is not int or stats[name] != count:
+            errors.append(f"stats.{name} must equal {count}")
+    if any(not isinstance(link, dict) or type(link.get("line")) is not int for link in links):
+        errors.append("invalid line_links entry")
+    if not errors and links != build_line_links(graph["nodes"], graph["edges"]):
+        errors.append("line_links mismatch: expected exact node and edge reverse index")
     return errors
 
 
@@ -410,11 +480,18 @@ def render_entry_flows(graph: dict) -> str:
     edges_from: dict[str, list[dict]] = defaultdict(list)
     for edge in edges:
         edges_from[edge["from"]].append(edge)
+
+    def is_entry(node: dict) -> bool:
+        explicit = node.get("metadata", {}).get("entry_point")
+        if graph["languages"] == ["solidity"] and type(explicit) is bool:
+            return explicit
+        return bool(explicit or node.get("visibility") in {"public", "external", "entry"})
+
     entries = [
         node
         for node in nodes
         if node["type"] == "function"
-        and (node.get("metadata", {}).get("entry_point") or node.get("visibility") in {"public", "external", "entry"})
+        and is_entry(node)
     ]
     lines = ["# Jay Logic Entry Flows", ""]
     if not entries:

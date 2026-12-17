@@ -9,10 +9,10 @@ Each adapter module must expose:
 ```python
 LANGUAGE = "language-name"
 
-def detect(project_root: Path) -> bool:
+def detect(project_root: Path, include_files: list[Path] | None = None) -> bool:
     ...
 
-def collect(project_root: Path) -> dict:
+def collect(project_root: Path, include_files: list[Path] | None = None) -> dict:
     ...
 ```
 
@@ -22,11 +22,14 @@ def collect(project_root: Path) -> dict:
 {
     "language": "solidity",
     "nodes": [...],
-    "edges": [...]
+    "edges": [...],
+    "diagnostics": []  # optional
 }
 ```
 
 The core CLI handles schema validation, post-processing, markdown rendering, Mermaid rendering, and `line-links.tsv`.
+
+Adapters may report unresolved references in `diagnostics`. The core collects these records without interpreting language syntax. Omission means an empty list. See `schema.md` for the Solidity sidecar.
 
 ## Extraction Rules
 
